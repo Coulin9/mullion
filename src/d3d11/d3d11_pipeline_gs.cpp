@@ -164,7 +164,11 @@ public:
 
     info.raster_sample_count = SampleCount;
 
-    state_mesh_[0] = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_mesh_[0] = device_->ArchivedPipeline(
+        info, err,
+        [&](const WMTMeshRenderPipelineInfo &i, WMT::Reference<WMT::Error> &e) {
+          return device_->GetMTLDevice().newRenderPipelineState(i, e);
+        });
 
     if (state_mesh_[0] == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
@@ -176,7 +180,11 @@ public:
       info.mesh_function = gs[1].Function;
       info.fragment_function = {};
       info.rasterization_enabled = false;
-      state_mesh_[1] = device_->GetMTLDevice().newRenderPipelineState(info, err);
+      state_mesh_[1] = device_->ArchivedPipeline(
+          info, err,
+          [&](const WMTMeshRenderPipelineInfo &i, WMT::Reference<WMT::Error> &e) {
+            return device_->GetMTLDevice().newRenderPipelineState(i, e);
+          });
       if (state_mesh_[1] == nullptr)
         ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
     }

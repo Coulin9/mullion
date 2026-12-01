@@ -20,7 +20,10 @@
 #endif
 
 #ifdef MULLION_NATIVE
+#include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CFString.h>
+#include <algorithm>
+#include <cstdio>
 #include <mutex>
 #include <new>
 #include <string_view>
@@ -139,6 +142,71 @@ std::string getExePath() {
 #else
   return std::string(""); //TODO
 #endif
+}
+
+CacheIdentity getCacheIdentity() {
+  CacheIdentity id;
+  std::string fullPath = getExePath();
+  std::string basename;
+  if (!fullPath.empty()) {
+    auto last_sep = fullPath.find_last_of("/\\");
+    if (last_sep == std::string::npos) {
+      basename = fullPath;
+    } else {
+      basename = fullPath.substr(last_sep + 1);
+      std::string prefix = fullPath.substr(0, last_sep);
+      if (!prefix.empty() && prefix.size() <= 12) {
+        bool all_digits = true;
+        for (unsigned char c : prefix) {
+          if (c < '0' || c > '9') {
+            all_digits = false;
+            break;
+          }
+        }
+        if (all_digits)
+          id.steam_app_id = std::move(prefix);
+      }
+    }
+  }
+  if (basename.empty()) {
+    id.key = "default";
+    id.display_name = "default";
+    return id;
+  }
+  id.display_name = basename;
+#ifdef MULLION_NATIVE
+  std::string lower;
+  if (CFStringRef cf = CFStringCreateWithCString(nullptr, basename.c_str(), kCFStringEncodingUTF8)) {
+    if (CFMutableStringRef mut = CFStringCreateMutableCopy(nullptr, 0, cf)) {
+      CFStringLowercase(mut, nullptr);
+      CFIndex maxLen = CFStringGetMaximumSizeForEncoding(CFStringGetLength(mut), kCFStringEncodingUTF8) + 1;
+      std::string buf(static_cast<size_t>(maxLen), '\0');
+      if (CFStringGetCString(mut, buf.data(), maxLen, kCFStringEncodingUTF8))
+        lower = buf.c_str();
+      CFRelease(mut);
+    }
+    CFRelease(cf);
+  }
+  if (lower.empty()) {
+    lower = basename;
+    for (char &c : lower) {
+      if (c >= 'A' && c <= 'Z')
+        c = char(c + ('a' - 'A'));
+    }
+  }
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(lower.data(), static_cast<CC_LONG>(lower.size()), digest);
+  char hex16[17];
+  for (size_t i = 0; i < 8; ++i)
+    std::snprintf(hex16 + i * 2, 3, "%02x", static_cast<unsigned>(digest[i]));
+  hex16[16] = '\0';
+  id.key = id.steam_app_id.empty()
+      ? (std::string("exe-") + hex16)
+      : (std::string("steam-") + id.steam_app_id + "-" + hex16);
+#else
+  id.key = basename;
+#endif
+  return id;
 }
 
 void setThreadName(const std::string &name) {

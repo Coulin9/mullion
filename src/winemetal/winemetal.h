@@ -2411,9 +2411,9 @@ struct WMTTileRenderPipelineInfo {
   // keeps what the pipeline is made of with it, for MTLBinaryArchive_add to add it to an archive later
   bool keep_for_binary_archive;
   struct WMTConstMemoryPointer binary_archives_for_lookup;
-  uint8_t num_binary_archives_for_lookup;
+  uint16_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
-  uint8_t padding[6];
+  uint8_t padding[5];
 };
 
 WINEMETAL_API obj_handle_t MTLDevice_newTileRenderPipelineState(

@@ -9,6 +9,7 @@
 #include "wsi_window.hpp"
 #include "Metal.hpp"
 #include "mullion_format.hpp"
+#include "mullion_metal_cache.hpp"
 #include <unordered_map>
 #include <unordered_set>
 
@@ -497,6 +498,9 @@ private:
 
 static HRESULT CreateFactory(UINT Flags, bool Extended, REFIID riid, void **ppFactory) {
   InitializeVendorExtension();
+#ifdef MULLION_NATIVE
+  InitializeMetalCachePath();
+#endif
   try {
     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags, Extended);
     HRESULT hr = factory->QueryInterface(riid, ppFactory);

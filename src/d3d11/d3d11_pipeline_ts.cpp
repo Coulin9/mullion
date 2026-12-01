@@ -190,7 +190,11 @@ public:
     // FIXME: might be different on AMD GPU, if it's ever supported
     info.object_tgsize_is_multiple_of_sgwidth = true;
 
-    state_rasterization_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_rasterization_ = device_->ArchivedPipeline(
+        info, err,
+        [&](const WMTMeshRenderPipelineInfo &i, WMT::Reference<WMT::Error> &e) {
+          return device_->GetMTLDevice().newRenderPipelineState(i, e);
+        });
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",
           err.description().getUTF8String());

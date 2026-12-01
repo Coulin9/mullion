@@ -1,4 +1,5 @@
 #include "log/log.hpp"
+#include "mullion_metal_cache.hpp"
 #include "util_env.hpp"
 
 #include <directx-native/dxn_embedder.h>
@@ -11,7 +12,10 @@ extern "C" DXN_DEFINE_NATIVE_ABI_VERSION(mullion_)
 
 extern "C" int32_t
 mullion_set_executable_path(const char *path) {
-  return mullion::env::setExecutablePath(path);
+  int32_t res = mullion::env::setExecutablePath(path);
+  if (res == 0 && path && *path)
+    mullion::InitializeMetalCachePath();
+  return res;
 }
 
 extern "C" void *

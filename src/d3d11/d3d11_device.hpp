@@ -7,6 +7,9 @@
 #include "dxgi_interfaces.h"
 #include "mullion_device.hpp"
 #include "mullion_format.hpp"
+#include "thread.hpp"
+#include <shared_mutex>
+#include <span>
 
 struct MTL_GRAPHICS_PIPELINE_DESC;
 struct MTL_COMPUTE_PIPELINE_DESC;
@@ -69,6 +72,31 @@ public:
 
   virtual unsigned int GetDirectXVersion() = 0;
 
+  template <typename Info, typename Make>
+  auto
+  ArchivedPipeline(Info info, WMT::Reference<WMT::Error> &error, Make make) {
+    std::shared_lock lock(archive_lock);
+    auto archives = PipelineArchives();
+    if (archives.empty())
+      return make(info, error);
+    info.binary_archives_for_lookup.set(archives.data());
+    info.num_binary_archives_for_lookup = archives.size();
+    info.fail_on_binary_archive_miss = true;
+    if (auto found = make(info, error))
+      return found;
+    info.fail_on_binary_archive_miss = false;
+    info.keep_for_binary_archive = true;
+    error = {};
+    auto made = make(info, error);
+    if (made)
+      ArchivePipeline(made);
+    return made;
+  }
+
+  virtual std::span<const obj_handle_t> PipelineArchives() = 0;
+  virtual void ArchivePipeline(WMT::Object pipeline) = 0;
+
+  mullion::shared_mutex archive_lock;
   d3d11_device_mutex mutex;
   bool shares_with_d3d12 = false;
 };

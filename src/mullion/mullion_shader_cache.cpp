@@ -1,6 +1,19 @@
 #include "mullion_shader_cache.hpp"
+#include "log/log.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
+#include "winemetal.h"
+
+#include <atomic>
+#ifdef MULLION_NATIVE
+#include <cerrno>
+#include <cstdio>
+#include <ctime>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace mullion {
 
@@ -18,14 +31,161 @@ ShaderCache::getInstance(WMTMetalVersion version) {
   return *iter->second;
 }
 
+#ifdef MULLION_NATIVE
+namespace {
+
+std::string
+JsonEscape(const std::string &in) {
+  std::string out;
+  out.reserve(in.size() + 8);
+  for (unsigned char c : in) {
+    switch (c) {
+    case '"':  out += "\\\""; break;
+    case '\\': out += "\\\\"; break;
+    case '\b': out += "\\b"; break;
+    case '\f': out += "\\f"; break;
+    case '\n': out += "\\n"; break;
+    case '\r': out += "\\r"; break;
+    case '\t': out += "\\t"; break;
+    default:
+      if (c < 0x20) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+        out += buf;
+      } else {
+        out += static_cast<char>(c);
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+bool
+EnsurePrivateDirChain(const std::string &abs_dir) {
+  if (abs_dir.empty() || abs_dir[0] != '/')
+    return false;
+  std::string cur;
+  size_t pos = 0;
+  while (pos < abs_dir.size()) {
+    size_t next = abs_dir.find('/', pos + 1);
+    cur = (next == std::string::npos) ? abs_dir : abs_dir.substr(0, next);
+    if (!cur.empty() && cur != "/") {
+      if (mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST)
+        return false;
+    }
+    if (next == std::string::npos)
+      break;
+    pos = next;
+  }
+  struct stat st;
+  return stat(abs_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+void
+WriteCacheMetaJson(const std::string &rel_or_abs_dir, const env::CacheIdentity &id) {
+  std::string abs_dir = rel_or_abs_dir;
+  while (abs_dir.size() > 1 && abs_dir.back() == '/')
+    abs_dir.pop_back();
+  if (abs_dir.empty())
+    return;
+  if (abs_dir[0] != '/') {
+    char user_cache[PATH_MAX];
+    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, user_cache, sizeof(user_cache));
+    if (!len || len > sizeof(user_cache))
+      return;
+    std::string base = user_cache;
+    while (base.size() > 1 && base.back() == '/')
+      base.pop_back();
+    abs_dir = base + "/" + abs_dir;
+  }
+  if (!EnsurePrivateDirChain(abs_dir))
+    return;
+
+  std::string json = "{\n"
+                     "  \"schemaVersion\": 1,\n"
+                     "  \"backend\": \"mullion\",\n"
+                     "  \"gameKey\": \"" + JsonEscape(id.key) + "\",\n"
+                     "  \"displayName\": \"" + JsonEscape(id.display_name) + "\",\n"
+                     "  \"executable\": \"" + JsonEscape(id.display_name) + "\",\n";
+  if (!id.steam_app_id.empty())
+    json += "  \"steamAppId\": \"" + JsonEscape(id.steam_app_id) + "\",\n";
+  json += "  \"updatedAt\": " + std::to_string(static_cast<long long>(std::time(nullptr))) + "\n}\n";
+
+  char tmp_suffix[64];
+  std::snprintf(tmp_suffix, sizeof(tmp_suffix), "/.meta.json.tmp.%ld", static_cast<long>(getpid()));
+  const std::string tmp_path = abs_dir + tmp_suffix;
+  const std::string final_path = abs_dir + "/meta.json";
+  int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0)
+    return;
+  const char *p = json.data();
+  size_t remaining = json.size();
+  bool ok = true;
+  while (remaining > 0) {
+    ssize_t n = write(fd, p, remaining);
+    if (n <= 0) {
+      if (errno == EINTR)
+        continue;
+      ok = false;
+      break;
+    }
+    p += n;
+    remaining -= static_cast<size_t>(n);
+  }
+  if (close(fd) != 0)
+    ok = false;
+  if (!ok || rename(tmp_path.c_str(), final_path.c_str()) != 0)
+    unlink(tmp_path.c_str());
+}
+
+} // namespace
+#endif
+
 std::string
 ShaderCacheDirectory() {
   if (env::getEnvVar("MULLION_SHADER_CACHE") == "0")
     return {};
   if (auto path = env::getEnvVar("MULLION_SHADER_CACHE_PATH"); !path.empty() && path.starts_with("/"))
     return path.ends_with('/') ? path : path + "/";
+#ifdef MULLION_NATIVE
+  auto id = env::getCacheIdentity();
+  return str::format("brinewell-shader-cache/mullion/", id.key, "/");
+#else
   // Mullion's shaders differ from stock DXMT's at the same AIRCONV_VERSION, so the caches never share a directory
-  return str::format("mullion/", env::getExeName(), "/");
+  auto exe = env::getExeName();
+  if (exe.empty())
+    exe = "default";
+  return str::format("mullion/", exe, "/");
+#endif
+}
+
+void
+InitializeMetalCachePath() {
+  static std::atomic<bool> configured{false};
+  if (configured.exchange(true, std::memory_order_acq_rel))
+    return;
+  if (env::getEnvVar("MULLION_USE_DEFAULT_METAL_CACHE") == "1" ||
+      env::getEnvVar("MULLION_SHADER_CACHE") == "0")
+    return;
+#ifdef MULLION_NATIVE
+  auto dir = ShaderCacheDirectory();
+  if (dir.empty())
+    return;
+  auto id = env::getCacheIdentity();
+  WriteCacheMetaJson(dir, id);
+  auto metal_cache_path = dir + "metal";
+#else
+  auto exe = env::getExeName();
+  if (exe.empty())
+    exe = "default";
+  auto metal_cache_path = str::format("mullion/", exe, "/com.apple.metal");
+#endif
+  if (!WMTSetMetalShaderCachePath(metal_cache_path.c_str())) {
+    Logger::warn(str::format("Failed to set Metal cache path (", metal_cache_path, "), fallback to system default"));
+  } else {
+    Logger::info(str::format("Metal cache path set to ", metal_cache_path));
+  }
 }
 
 ShaderReflection

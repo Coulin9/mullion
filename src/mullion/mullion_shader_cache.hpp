@@ -3,6 +3,7 @@
 #include "thread.hpp"
 #include "airconv_public.h"
 #include "mullion_format.hpp"
+#include "mullion_metal_cache.hpp"
 #include "sha1/sha1_util.hpp"
 #include <shared_mutex>
 #include <span>

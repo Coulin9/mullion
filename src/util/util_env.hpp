@@ -74,6 +74,14 @@ std::string getExePath();
 int32_t setExecutablePath(const char *path);
 #endif
 
+struct CacheIdentity {
+  std::string key;
+  std::string display_name;
+  std::string steam_app_id;
+};
+
+CacheIdentity getCacheIdentity();
+
 /**
  * \brief Sets name of the calling thread
  * \param [in] name Thread name

@@ -20,11 +20,15 @@
 #include "mullion_command_queue.hpp"
 #include "mullion_device.hpp"
 #include "mullion_format.hpp"
+#include "mullion_shader_cache.hpp"
+#include "util_env.hpp"
 #include "ftl.hpp"
 #include "d3d11_resource.hpp"
 #include "d3d11_enumerable.hpp"
 #include "dxgi_object.hpp"
 #include <atomic>
+#include <chrono>
+#include <limits>
 #include <memory>
 #include <d3d11sdklayers.h>
 #include <deque>
@@ -398,6 +402,117 @@ public:
       info_queue_ = std::make_unique<D3D11InfoQueue>(container);
     is_traced_ = !!::GetModuleHandle("dxgitrace.dll");
     format_inspector_.Inspect(GetMTLDevice());
+  }
+
+  ~MTLD3D11DeviceImpl() {
+    context_.reset();
+    pipeline_cache_.reset();
+    if (archive_writer_.joinable()) {
+      {
+        std::lock_guard lock(archive_mutex_);
+        archive_closing_ = true;
+      }
+      archive_changed_.notify_one();
+      archive_writer_.join();
+    }
+  }
+
+  static bool
+  ArchiveKept() {
+    return !ShaderCacheDirectory().empty() && env::getEnvVar("MTL_CAPTURE_ENABLED") != "1";
+  }
+
+  std::string
+  ShardPath(size_t shard) {
+    return str::format(archive_path_, shard, ".metallib");
+  }
+
+  std::span<const obj_handle_t>
+  PipelineArchives() override {
+    std::call_once(archive_opened_, [this] {
+      WMT::Reference<WMT::Error> error;
+      WMT::Reference<WMT::BinaryArchive> added;
+      if (!ArchiveKept() || !(added = GetMTLDevice().newBinaryArchive(nullptr, error)))
+        return;
+      auto pipelines = str::format(
+          ShaderCacheDirectory(), "pipelines_d3d11_", uint32_t(device_.metalVersion()), "_"
+      );
+      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "_");
+      WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
+      while (archives_.size() + 1 < kMaxArchives)
+        if (auto read = GetMTLDevice().newBinaryArchive(ShardPath(archives_.size()).c_str(), error))
+          archives_.push_back(std::move(read));
+        else
+          break;
+      archives_.push_back(std::move(added));
+      for (auto &archive : archives_)
+        archive_handles_.push_back(archive.handle);
+      archive_writer_ = mullion::thread([this] { WriteArchive(); });
+    });
+    return archive_handles_;
+  }
+
+  void
+  ArchivePipeline(WMT::Object pipeline) override {
+    {
+      std::lock_guard lock(archive_mutex_);
+      archive_adds_.push_back(pipeline);
+    }
+    archive_changed_.notify_one();
+  }
+
+  void
+  WriteArchive() {
+    env::setThreadName("mullion-d3d11-archive");
+    std::unique_lock lock(archive_mutex_);
+    std::chrono::steady_clock::duration took{};
+    for (;;) {
+      archive_changed_.wait(lock, [&] { return archive_closing_ || !archive_adds_.empty(); });
+      while (!archive_adds_.empty() && shard_archived_ < kPipelinesPerArchive) {
+        auto pipeline = std::move(archive_adds_.front());
+        archive_adds_.pop_front();
+        lock.unlock();
+        if (!archives_.empty())
+          archives_.back().add(pipeline);
+        pipeline = nullptr;
+        lock.lock();
+        shard_archived_++;
+      }
+      if (shard_archived_ < kPipelinesPerArchive && !archive_closing_ &&
+          archive_changed_.wait_for(lock, took, [&] { return archive_closing_ || !archive_adds_.empty(); }))
+        continue;
+      if (!shard_archived_)
+        return;
+      bool last = archive_closing_ && archive_adds_.empty();
+      lock.unlock();
+      auto start = std::chrono::steady_clock::now();
+      WMT::Reference<WMT::Error> error;
+      std::string path;
+      if (!archives_.empty()) {
+        path = ShardPath(archives_.size() - 1);
+        std::lock_guard whole(archive_lock);
+        if (!archives_.back().serialize(path.c_str(), error)) {
+          ERR("Metal faulted writing the D3D11 pipeline archive ", path, "; its ", shard_archived_,
+              " pipelines are not kept");
+          archives_.back().handle = NULL_OBJECT_HANDLE;
+          archives_.pop_back();
+          archive_handles_.pop_back();
+        }
+        WMT::Reference<WMT::Error> unused;
+        if (!last && archives_.size() < kMaxArchives)
+          if (auto next = GetMTLDevice().newBinaryArchive(nullptr, unused)) {
+            archive_handles_.push_back(next.handle);
+            archives_.push_back(std::move(next));
+          }
+      }
+      took = std::chrono::steady_clock::now() - start;
+      if (error)
+        ERR("Failed to write the D3D11 pipeline archive ", path, ": ", error.description().getUTF8String());
+      lock.lock();
+      shard_archived_ = 0;
+      if (last)
+        return;
+    }
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -1575,6 +1690,20 @@ private:
   std::atomic<bool> d3d10_interfaces_ = GetDirectXVersion() == 10;
   D3D11Multithread d3dmt_;
   std::unique_ptr<D3D11InfoQueue> info_queue_;
+
+  static constexpr uint32_t kPipelinesPerArchive = 32;
+  static constexpr size_t kMaxArchives =
+      std::numeric_limits<decltype(WMTRenderPipelineInfo::num_binary_archives_for_lookup)>::max();
+  std::once_flag archive_opened_;
+  std::vector<WMT::Reference<WMT::BinaryArchive>> archives_;
+  std::vector<obj_handle_t> archive_handles_;
+  std::string archive_path_;
+  mullion::mutex archive_mutex_;
+  mullion::condition_variable archive_changed_;
+  std::deque<WMT::Reference<WMT::Object>> archive_adds_;
+  uint32_t shard_archived_ = 0;
+  bool archive_closing_ = false;
+  mullion::thread archive_writer_;
 };
 
 /**

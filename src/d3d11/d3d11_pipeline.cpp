@@ -102,7 +102,11 @@ public:
     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_ = device_->ArchivedPipeline(
+        info, err,
+        [&](const WMTRenderPipelineInfo &i, WMT::Reference<WMT::Error> &e) {
+          return device_->GetMTLDevice().newRenderPipelineState(i, e);
+        });
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
@@ -178,7 +182,11 @@ public:
     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
     info.immutable_buffers = (1 << 29) | (1 << 30);
 
-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+    state_ = device_->ArchivedPipeline(
+        info, err,
+        [&](const WMTComputePipelineInfo &i, WMT::Reference<WMT::Error> &e) {
+          return device_->GetMTLDevice().newComputePipelineState(i, e);
+        });
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());

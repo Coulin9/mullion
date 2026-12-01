@@ -75,7 +75,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
   }
   [[NSFileManager defaultManager] createDirectoryAtPath:path_is_file ? [path stringByDeletingLastPathComponent] : path
                             withIntermediateDirectories:YES
-                                             attributes:nil
+                                             attributes:@{NSFilePosixPermissions : @0700}
                                                   error:nil];
   return path;
 }
@@ -416,20 +416,27 @@ remove_archive_folders(NSString *cache) {
 int
 _WMTSetMetalShaderCachePath(void *obj) {
   struct unixcall_setmetalcachepath *params = obj;
-  NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  NSString *resolved_path = resolve_cache_dir(path, false);
-  MTLSetShaderCachePath(resolved_path);
-  params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
-  if (params->ret_success)
-    remove_archive_folders(resolved_path);
-  [path release];
+  @autoreleasepool {
+    NSString *path = [NSString stringWithUTF8String:params->path.ptr];
+    NSString *resolved_path = path ? resolve_cache_dir(path, false) : nil;
+    if (resolved_path) {
+      resolved_path = [resolved_path stringByStandardizingPath];
+      MTLSetShaderCachePath(resolved_path);
+      NSString *actual = MTLGetShaderCachePath();
+      params->ret_success = actual && [[actual stringByStandardizingPath] isEqualToString:resolved_path];
+      if (params->ret_success)
+        remove_archive_folders(resolved_path);
+    } else {
+      params->ret_success = 0;
+    }
+  }
   return 0;
 };
 
 #else
 
 int
-WMTSetMetalShaderCachePath(void *obj) {
+_WMTSetMetalShaderCachePath(void *obj) {
   struct unixcall_setmetalcachepath *params = obj;
   params->ret_success = 0;
   return 0;
