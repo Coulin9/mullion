@@ -162,6 +162,19 @@ public:
 
   void *
   MapDynamicBuffer(Rc<DynamicBuffer> &dynamic, uint64_t current_seq_id, uint64_t coherent_seq_id) {
+#ifdef MULLION_NATIVE
+    if (unlikely(dynamic->hasExternalSlots())) {
+      if (auto ext = dynamic->allocateImmediateExternal(coherent_seq_id)) {
+        dynamic->updateImmediateName(current_seq_id, std::move(ext), 0, false);
+        EmitST([allocation = dynamic->immediateName(),
+                buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+          allocation->useSuballocation(0);
+          auto _ = buffer->rename(forward_rc(allocation));
+        });
+        return dynamic->immediateMappedMemory();
+      }
+    }
+#endif
     if (auto next_sub = dynamic->nextSuballocation()) {
       EmitST([allocation = dynamic->immediateName(), next_sub](ArgumentEncodingContext &enc) mutable {
         allocation->useSuballocation(next_sub);
@@ -235,6 +248,32 @@ public:
         pMappedResource->RowPitch = buffer_length;
         pMappedResource->DepthPitch = buffer_length;
       } else {
+#ifdef MULLION_NATIVE
+        if (unlikely(dynamic->hasExternalSlots())) {
+          if (auto ext = dynamic->tryPromoteExternal(coherent_seq_id)) {
+            std::memcpy(ext->mappedMemory(0), dynamic->immediateMappedMemory(), buffer_length);
+            if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
+              state_.InputAssembler.VertexBuffers.set_dirty();
+            }
+            if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
+              for (auto &stage : state_.ShaderStages) {
+                stage.ConstantBuffers.set_dirty();
+              }
+            }
+            if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
+              for (auto &stage : state_.ShaderStages) {
+                stage.SRVs.set_dirty();
+              }
+            }
+            dynamic->updateImmediateName(current_seq_id, std::move(ext), 0, false);
+            EmitST([allocation = dynamic->immediateName(),
+                    buffer = Rc(dynamic->buffer)](ArgumentEncodingContext &enc) mutable {
+              allocation->useSuballocation(0);
+              auto _ = buffer->rename(forward_rc(allocation));
+            });
+          }
+        }
+#endif
         pMappedResource->pData = dynamic->immediateMappedMemory();
         pMappedResource->RowPitch = buffer_length;
         pMappedResource->DepthPitch = buffer_length;

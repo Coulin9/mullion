@@ -421,4 +421,38 @@ WrapBuffer(
   return wrapped->QueryInterface(riid, ppBuffer);
 }
 
+#ifdef MULLION_NATIVE
+extern "C" int32_t
+mullion_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t backing_length, uint32_t cookie) {
+  if (!d3d11_buffer)
+    return E_INVALIDARG;
+  auto buf = com_cast<ID3D11Buffer>(static_cast<IUnknown *>(d3d11_buffer));
+  if (!buf)
+    return E_NOINTERFACE;
+  D3D11_BUFFER_DESC desc {};
+  buf->GetDesc(&desc);
+  if (desc.Usage != D3D11_USAGE_DYNAMIC || !(desc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE))
+    return E_INVALIDARG;
+  UINT len = 0, bind_flags = 0;
+  auto dynamic = GetDynamicBuffer(buf.ptr(), &len, &bind_flags);
+  if (!dynamic)
+    return E_INVALIDARG;
+  return dynamic->bindExternalFd(fd, backing_length, cookie);
+}
+
+extern "C" int
+mullion_d3d11_buffer_external_cookie(void *d3d11_buffer, const void *mapped_ptr, uint32_t *out_cookie) {
+  if (!d3d11_buffer || !mapped_ptr || !out_cookie)
+    return -1;
+  auto buf = com_cast<ID3D11Buffer>(static_cast<IUnknown *>(d3d11_buffer));
+  if (!buf)
+    return -1;
+  UINT len = 0, bind_flags = 0;
+  auto dynamic = GetDynamicBuffer(buf.ptr(), &len, &bind_flags);
+  if (!dynamic)
+    return -1;
+  return dynamic->externalCookie(mapped_ptr, out_cookie);
+}
+#endif
+
 } // namespace mullion
