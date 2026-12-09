@@ -785,6 +785,14 @@ public:
 
   ~MTLD3D12GraphicsCommandListImpl() {}
 
+  // whether this list is recording into its allocator: Initialize set encoder_count to its sentinel when the start
+  // succeeded; Close and a failed Reset leave it below. Every public recording entry point checks it, so a list
+  // that never recorded, recorded and closed, or failed to start cannot chain a pass into a null encoder (M4-BUG-03)
+  bool
+  IsRecording() const {
+    return encoder_count == std::numeric_limits<size_t>::max() && allocator_ && allocator_->encoder_last;
+  }
+
   void
   ResetState(ID3D12PipelineState *pInitialPipelineState) {
     pso_graphics_ = nullptr;
@@ -882,8 +890,19 @@ public:
     left_for_later_ = false;
     events_.clear();
 
-    encoder_count = std::numeric_limits<size_t>::max();
-    return allocator_->StartRecord(&entry);
+    // start first: a list whose allocator refuses it never records, and encoder_count stays below its sentinel so
+    // every recording entry point is inert on it (M4-BUG-03)
+    HRESULT hr = allocator_->StartRecord(&entry);
+    if (SUCCEEDED(hr))
+      encoder_count = std::numeric_limits<size_t>::max();
+    else {
+      // M4-BUG-03: a list whose allocator refuses it records nothing and must carry no reachable entry, so a later
+      // ExecuteCommandLists skips it instead of handing a dangling entry to Commit
+      encoder_count = 0;
+      entry = nullptr;
+      recorded_on = nullptr;
+    }
+    return hr;
   }
 
   HRESULT
@@ -944,8 +963,14 @@ public:
       recording_error_ = hr;
     // a list whose recording failed is closed with nothing in it ("If an error was encountered during recording,
     // the error code is returned here", ID3D12GraphicsCommandList::Close)
-    if (FAILED(recording_error_))
-      allocator_->Discard(entry);
+    if (FAILED(recording_error_)) {
+      if (entry)
+        allocator_->Discard(entry);
+      // M4-BUG-03: the discarded entry must not stay reachable — Clear/Reset retire it and a later
+      // ExecuteCommandLists would hand the dangling list->entry to Commit (use-after-free)
+      entry = nullptr;
+      recorded_on = nullptr;
+    }
     return recording_error_;
   };
 
@@ -958,6 +983,8 @@ public:
 
   void STDMETHODCALLTYPE
   ClearState(ID3D12PipelineState *pPipelineState) {
+    if (!IsRecording())
+      return;
     // predication is state too
     EndPredication();
     allocator_->InvalidateCurrentPass();
@@ -1151,10 +1178,13 @@ public:
           break;
         continue;
       }
-      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now
-      clear->previous->next = clear->next;
-      if (clear->next && clear->next->type == EncoderType::Clear)
-        static_cast<RenderEncoderData *>(clear->next)->previous = clear->previous;
+      // out of the list, which only clear passes leave: the next one, if a clear, follows the one before now. A
+      // clear at the head of the list has no one before it (M4-BUG-03)
+      if (clear->previous) {
+        clear->previous->next = clear->next;
+        if (clear->next && clear->next->type == EncoderType::Clear)
+          static_cast<RenderEncoderData *>(clear->next)->previous = clear->previous;
+      }
       if (allocator_->encoder_last == clear)
         allocator_->encoder_last = clear->previous;
       allocator_->encoder_count_--;
@@ -1169,6 +1199,8 @@ public:
 
   DrawCallStatus
   PreDraw(bool SkipResourceBinding = false, bool Native = false) {
+    if (!IsRecording())
+      return DrawCallStatus::Invalid;
     TakeFuller();
     if (!pso_graphics_)
       return DrawCallStatus::Invalid;
@@ -1867,10 +1899,18 @@ public:
     cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
     cmd.indirect_args_offset = arguments_offset;
     // the slots after it only add room
-    return batch->most_points > batch->Room(batch->slot_points, batch->pass_points, batch->most_points,
-                                            device_->kTessellationMostPoints) ||
-           batch->most_indices > batch->Room(batch->slot_indices, batch->pass_indices, batch->most_indices,
-                                             device_->kTessellationMostIndices);
+    bool overflow =
+        batch->most_points > batch->Room(batch->slot_points, batch->pass_points, batch->most_points,
+                                         device_->kTessellationMostPoints) ||
+        batch->most_indices > batch->Room(batch->slot_indices, batch->pass_indices, batch->most_indices,
+                                          device_->kTessellationMostIndices);
+    // Emit the fallback mesh draw whenever the pass's arena may have no room: once the arguments arena has grown to
+    // half its 1 GiB (Time Spy does on Frame 1, before tessellation rooms grow) or under 512 MiB is still free, every
+    // tessellated draw carries a fallback, so FinishTessellation sees can_shrink == true and skips the pass's
+    // point/index arena allocations entirely instead of starving mandatory Spill=true allocs (M4-BUG-03)
+    return overflow ||
+           device_->recording.arguments.Usable() >= RecordingArena::kSize / 2 ||
+           device_->recording.arguments.FreeBytes() < (size_t(512) << 20);
   }
 
   static bool
@@ -2338,6 +2378,8 @@ public:
 
   void STDMETHODCALLTYPE
   Dispatch(UINT X, UINT Y, UINT Z) {
+    if (!IsRecording())
+      return;
     if (Bundled() && Record([=](auto *l) { l->Dispatch(X, Y, Z); }))
       return;
     if (pso_compute_ && pso_compute_->groups_work_together) {
@@ -2390,6 +2432,8 @@ public:
 
   bool
   PreBlit() {
+    if (!IsRecording())
+      return false;
     if (!allocator_->encoder_current || allocator_->encoder_current->type != EncoderType::Blit) {
       allocator_->InvalidateCurrentPass();
       auto render = allocator_->AllocatePass<BlitEncoderData>();
@@ -2427,6 +2471,8 @@ public:
   PreCopy(
       Hoisted &hoisted, ID3D12Resource *pDst, UINT DstSubresource, ID3D12Resource *pSrc, UINT SrcSubresource
   ) {
+    if (!IsRecording())
+      return false;
     auto render = allocator_->encoder_current;
     D3D12_HEAP_PROPERTIES heap{};
     if (!HoistsCopies() || !render || render->type != EncoderType::Render || render != targets_pass_ ||
@@ -3057,6 +3103,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetPipelineState(ID3D12PipelineState *pPSO) {
+    if (!IsRecording())
+      return;
     if (Bundled() && Record([pso = Com<ID3D12PipelineState>(pPSO)](auto *l) { l->SetPipelineState(pso.ptr()); }))
       return;
     if (!pPSO) {
@@ -3150,6 +3198,8 @@ public:
   }
 
   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
+    if (!IsRecording())
+      return;
     WriteMarkers();
     constexpr auto pixels = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
                             D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -3430,6 +3480,8 @@ public:
       UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
   ) {
+    if (!IsRecording())
+      return;
     bool changed = num_rtvs != NumRTV;
     // the views as they are now: a descriptor written over after this call is not the bound one
     auto bind = [&](MTL_RENDER_TARGET_DESC &bound, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
@@ -3455,6 +3507,8 @@ public:
       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
       const D3D12_RECT *Rects
   ) {
+    if (!IsRecording())
+      return;
     PredicatedPasses predicated(this);
     auto [Heap, Index] = GetRenderTargetHeap(device_, DSV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
@@ -3518,6 +3572,8 @@ public:
   ClearRenderTargetView(
       D3D12_CPU_DESCRIPTOR_HANDLE RTV, const FLOAT Color[4], UINT RectCount, const D3D12_RECT *Rects
   ) {
+    if (!IsRecording())
+      return;
     PredicatedPasses predicated(this);
     auto [Heap, Index] = GetRenderTargetHeap(device_, RTV);
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
@@ -3843,6 +3899,8 @@ public:
 
   void STDMETHODCALLTYPE
   BeginQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    if (!IsRecording())
+      return;
     // a bundle's query is the calling list's: it counts that list's draws, the bundle's among them
     if (Bundled() &&
         Record([=, heap = Com<ID3D12QueryHeap>(pHeap)](auto *l) { l->BeginQuery(heap.ptr(), Type, Index); }))
@@ -3888,6 +3946,8 @@ public:
 
   void STDMETHODCALLTYPE
   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
+    if (!IsRecording())
+      return;
     if (Bundled() && Record([=, heap = Com<ID3D12QueryHeap>(pHeap)](auto *l) { l->EndQuery(heap.ptr(), Type, Index); }))
       return;
     OrderingPoint();
@@ -3970,6 +4030,8 @@ public:
       ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT QueryCount, ID3D12Resource *pDstBuffer,
       UINT64 AlignedDstBufferOffset
   ) {
+    if (!IsRecording())
+      return;
     OrderingPoint();
     auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
     auto resource = static_cast<MTLD3D12Resource *>(pDstBuffer);
@@ -4081,6 +4143,8 @@ public:
 
   // the region's work follows the predicate as it is when the region starts
   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+    if (!IsRecording())
+      return;
     OrderingPoint();
     EndPredication();
     if (!pBuffer)
@@ -4147,6 +4211,8 @@ public:
       ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgBuffer,
       UINT64 ArgBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
   ) {
+    if (!IsRecording())
+      return;
     if (Bundled() && Record([=, sig = Com<ID3D12CommandSignature>(pCommandSignature), args = Com<ID3D12Resource>(pArgBuffer), count = Com<ID3D12Resource>(pCountBuffer)](auto *l) { l->ExecuteIndirect(sig.ptr(), MaxCommandCount, args.ptr(), ArgBufferOffset, count.ptr(), CountBufferOffset); }))
       return;
     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
@@ -4545,6 +4611,8 @@ public:
 
   void STDMETHODCALLTYPE
   SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) {
+    if (!IsRecording())
+      return;
     // one pattern for every pixel (tier 1), or none to take the standard one back; other calls are dropped
     bool reset = !NumSamplesPerPixel && !NumPixels;
     if (!reset && (NumPixels != 1 || !std::has_single_bit(NumSamplesPerPixel) ||
@@ -4641,6 +4709,8 @@ public:
       ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource,
       UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode
   ) {
+    if (!IsRecording())
+      return;
     // a source with one sample has nothing to resolve: its texels are the result, so it is a copy of the rectangle
     // (Metal resolves only multisampled attachments). CopyTextureRegion opens the predication of its own
     if (ResolveMode != D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK &&
@@ -4756,6 +4826,8 @@ public:
   WriteBufferImmediate(
       UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams, const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes
   ) {
+    if (!IsRecording())
+      return;
     if (pModes)
       for (auto mode : std::span(pModes, Count))
         if (mode != D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT && mode != D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN &&
@@ -4848,6 +4920,8 @@ public:
       UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
       const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags
   ) {
+    if (!IsRecording())
+      return;
     D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     UINT target_count = 0;
     pass_resolves_.clear();
@@ -5110,6 +5184,8 @@ public:
       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs,
       const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs
   ) {
+    if (!IsRecording())
+      return;
     auto &inputs = pDesc->Inputs;
     bool top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     // an update refits its source, into itself or into a structure of its size
@@ -5276,6 +5352,8 @@ public:
       const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures,
       const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData
   ) {
+    if (!IsRecording())
+      return;
     std::vector<std::shared_ptr<AccelerationStructure>> structures;
     for (auto address : std::span(pSourceAccelerationStructureData, NumSourceAccelerationStructures))
       structures.push_back(device_->LookupAccelerationStructure(address));
@@ -5422,6 +5500,8 @@ public:
       D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData,
       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode
   ) {
+    if (!IsRecording())
+      return;
     // a serialized structure is not one yet; the queue builds it, which is not this copy
     bool deserialize = Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE;
     bool compact = Mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT;
@@ -5617,6 +5697,8 @@ public:
   // enhanced barriers order work as ResourceBarrier does
   void STDMETHODCALLTYPE
   Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
+    if (!IsRecording())
+      return;
     WriteMarkers();
     barrier_serial_++;
     constexpr auto pixels =
@@ -5785,6 +5867,8 @@ public:
 
   HRESULT
   TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) {
+    if (!IsRecording())
+      return FAIL(E_FAIL);
     if (!pDesc || !ppCache)
       return E_INVALIDARG;
     auto color = UpscaleTexture(pDesc->Color), output = UpscaleTexture(pDesc->Output),
@@ -5924,6 +6008,8 @@ public:
 
   HRESULT
   DenoisedUpscale(const MTL_DENOISED_UPSCALE_D3D12_DESC *pDesc, IMTLD3D12Upscaler **ppCache) {
+    if (!IsRecording())
+      return FAIL(E_FAIL);
     if (!pDesc || !ppCache)
       return E_INVALIDARG;
     auto color = UpscaleTexture(pDesc->Color), output = UpscaleTexture(pDesc->Output),

@@ -39,6 +39,7 @@ public:
     GetSystemInfo(&system);
     block_ = system.dwAllocationGranularity;
     used_.assign(kSize / block_, false);
+    used_blocks_ = 0;
     limit_ = std::clamp<size_t>(usable / block_, 1, used_.size());
     return (base = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   }
@@ -50,6 +51,14 @@ public:
     return limit_ * block_;
   }
 
+  // how much of the WHOLE arena is not in use — free blocks across all of kSize, not just the handed-out window.
+  // the pressure signal for optional Spill=false tessellation callers, which back off well before the arena fills
+  size_t
+  FreeBytes() {
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    return (used_.size() - used_blocks_) * block_;
+  }
+
   // hands out the first `usable` bytes, no fewer than it did
   void
   Grow(size_t usable) {
@@ -57,16 +66,38 @@ public:
     limit_ = std::clamp<size_t>(usable / block_, limit_, used_.size());
   }
 
-  // the first whole blocks in one piece that hold `bytes`, of those handed out
+  // the first whole blocks in one piece that hold `bytes`, of those handed out. `reserve_bytes` keeps that much of
+  // the WHOLE arena free — checked against total capacity (used_.size()), not the handed-out window, so a small
+  // window does not force a premature GrowArguments. An optional Spill=false caller passes a reserve so mandatory
+  // Spill=true allocations (TessellationPass, CBVs, draws) always have room, and fails cleanly once free space would
+  // drop under it instead of starving them
   std::optional<Run>
-  Acquire(size_t bytes) {
+  Acquire(size_t bytes, size_t reserve_bytes = 0, bool from_top = false) {
     size_t count = std::max<size_t>(bytes + block_ - 1, block_) / block_;
+    size_t reserve = reserve_bytes ? (reserve_bytes + block_ - 1) / block_ : 0;
     std::lock_guard<mullion::mutex> lock(mutex_);
-    for (size_t i = 0, free = 0; i < limit_; i++) {
-      free = used_[i] ? 0 : free + 1;
-      if (free == count) {
-        std::fill_n(used_.begin() + (i + 1 - count), count, true);
-        return Run{(i + 1 - count) * block_, count * block_};
+    if (used_blocks_ + count + reserve > used_.size())
+      return {};
+    if (from_top) {
+      // transient Spill=false hull/tessellation runs come off the TOP so small persistent Spill=true runs keep the
+      // low end tight and a large contiguous middle stays unfragmented for the mandatory allocations (M4-BUG-03)
+      for (size_t i = limit_, free = 0; i > 0; i--) {
+        free = used_[i - 1] ? 0 : free + 1;
+        if (free == count) {
+          size_t start = i - 1;
+          std::fill_n(used_.begin() + start, count, true);
+          used_blocks_ += count;
+          return Run{start * block_, count * block_};
+        }
+      }
+    } else {
+      for (size_t i = 0, free = 0; i < limit_; i++) {
+        free = used_[i] ? 0 : free + 1;
+        if (free == count) {
+          std::fill_n(used_.begin() + (i + 1 - count), count, true);
+          used_blocks_ += count;
+          return Run{(i + 1 - count) * block_, count * block_};
+        }
       }
     }
     return {};
@@ -75,11 +106,14 @@ public:
   void
   Release(const Run &run) {
     std::lock_guard<mullion::mutex> lock(mutex_);
-    std::fill_n(used_.begin() + run.offset / block_, run.length / block_, false);
+    size_t count = run.length / block_;
+    std::fill_n(used_.begin() + run.offset / block_, count, false);
+    used_blocks_ = used_blocks_ >= count ? used_blocks_ - count : 0;
   }
 
 private:
   size_t block_ = 0, limit_ = 0;
+  size_t used_blocks_ = 0;
   std::vector<bool> used_;
   mullion::mutex mutex_;
 };

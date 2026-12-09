@@ -199,6 +199,9 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   static constexpr size_t kMostRun = size_t(4) << 20;
   static constexpr uint64_t kIdleResets = 50;
   uint64_t resets_ = 0;
+  // the device's trim epoch this allocator last saw at a Reset: when it has moved, some allocator gave runs back it
+  // never used, and this one drops its unused runs at once instead of holding them out for kIdleResets (M4-BUG-03)
+  uint64_t seen_trim_epoch_ = 0;
   // the device's arenas (RecordingArena): commands, and what the GPU reads
   void *cpu_heap_ = nullptr;
   Cursor cpu_cursor_;
@@ -364,6 +367,16 @@ public:
   InvalidateCurrentPass() {
     if (!encoder_current)
       return;
+    if (!encoder_last) {
+      // nothing ever started recording into this allocator (a list whose start failed): the pass has nowhere to
+      // link. Discard takes the chain after its argument, so a root wrapping the pass discards it whole, and the
+      // tessellation finish and the pass count are skipped: nothing was recorded (M4-BUG-03)
+      EncoderData root(EncoderType::Null, encoder_current);
+      encoder_current->next = nullptr;
+      Discard(&root);
+      encoder_current = nullptr;
+      return;
+    }
     if (encoder_current->type == EncoderType::Render && static_cast<RenderEncoderData *>(encoder_current)->tessellation)
       FinishTessellation(static_cast<RenderEncoderData *>(encoder_current));
     encoder_last->next = encoder_current;
@@ -405,6 +418,13 @@ public:
   // one in the pass's memory would overwrite it. `Spill` false: none, where the caller has another way
   std::optional<size_t>
   Allocate(RecordingArena &arena, Cursor &cursor, size_t Length, size_t Alignment, bool Spill = true) {
+    // optional Spill=false recording-arena callers (tessellation hull outputs, FinishTessellation point/index
+    // halving) keep 128 MiB of the WHOLE arena free for mandatory Spill=true allocations (TessellationPass, CBVs,
+    // draws): they fail cleanly and fall back to mesh draws instead of starving the list with E_OUTOFMEMORY
+    const size_t reserve = (!Spill && &arena == &device_->recording.arguments) ? (size_t(128) << 20) : 0;
+    // transient Spill=false hull/tessellation buffers allocate from the top of the arguments arena so the small
+    // persistent Spill=true runs stay clustered at the bottom and a contiguous middle survives (M4-BUG-03)
+    const bool from_top = (!Spill && &arena == &device_->recording.arguments);
     auto aligned = cursor.offset + align_forward_adjustment((void *)cursor.offset, Alignment);
     if (unlikely(Length > cursor.end - std::min(aligned, cursor.end))) {
       auto kept = std::find_if(cursor.runs.begin() + cursor.taken, cursor.runs.end(), [&](auto &unused) {
@@ -415,22 +435,37 @@ public:
         for (auto &has : cursor.runs)
           held += has.run.length;
         // a run starts at a block, which is aligned for anything recorded
-        auto run = arena.Acquire(std::max(Length, std::min(held, kMostRun)));
+        auto run = arena.Acquire(std::max(Length, std::min(held, kMostRun)), reserve, from_top);
         // an arena without that much in one piece may still have what is asked for
         if (!run && held > Length)
-          run = arena.Acquire(Length);
+          run = arena.Acquire(Length, reserve, from_top);
         // what the GPU reads grows, and a list goes on in a buffer that covers its new run (GrowArguments)
         if (&arena == &device_->recording.arguments) {
           for (size_t seen = arena.Usable(); !run && GrowArguments(seen); seen = arena.Usable())
-            run = arena.Acquire(Length);
+            run = arena.Acquire(Length, reserve, from_top);
           if (run && run->offset + run->length > gpu_heap_buffer_length_)
             TakeLastArgumentsBuffer();
+        }
+        if (!run) {
+          // the device's arena has no room: tell every allocator to drop the runs it is not using at its next
+          // Reset, and if this one holds runs it never recorded into, give them back now and ask once more rather
+          // than spill (M4-BUG-03). Other allocators may be hoarding even when this one holds nothing unused.
+          device_->recording.trim_epoch.fetch_add(1, std::memory_order_relaxed);
+          if (cursor.taken < cursor.runs.size()) {
+            for (auto unused = cursor.runs.begin() + cursor.taken; unused != cursor.runs.end(); ++unused)
+              arena.Release(unused->run);
+            cursor.runs.erase(cursor.runs.begin() + cursor.taken, cursor.runs.end());
+            run = arena.Acquire(Length, reserve, from_top);
+            if (run && &arena == &device_->recording.arguments &&
+                run->offset + run->length > gpu_heap_buffer_length_)
+              TakeLastArgumentsBuffer();
+          }
         }
         if (!run) {
           if (!Spill)
             return std::nullopt;
           if (!std::exchange(exhausted_, true))
-            ERR("CommandAllocator: the recording arena has no room for ", Length, " bytes more; the list is cut off");
+            ERR("CommandAllocator: the recording arena (", &arena == &device_->recording.arguments ? "arguments" : "commands", ") has no room for ", Length, " bytes more; free ", arena.FreeBytes(), ", usable ", arena.Usable(), "; the list is cut off");
           spill_.emplace_back(Length + Alignment);
           auto at = (size_t)spill_.back().data();
           return at + align_forward_adjustment((void *)at, Alignment) - (size_t)arena.base;

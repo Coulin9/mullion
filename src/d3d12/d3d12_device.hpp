@@ -910,6 +910,9 @@ public:
     // blocks of `arguments` nothing writes: the zeros an indirect draw's indices past their view read
     std::optional<RecordingArena::Run> zeros;
     mullion::mutex mutex;
+    // bumped when an allocator gives back runs it holds but never recorded into (Allocate's self-reclaim), so every
+    // allocator drops its own unused runs at its next Reset instead of holding them out for kIdleResets (M4-BUG-03)
+    std::atomic<uint64_t> trim_epoch{0};
   } recording;
 
   // the width of the GPU's SIMD groups, which run D3D12's waves

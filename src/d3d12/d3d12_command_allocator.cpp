@@ -353,12 +353,19 @@ MTLD3D12CommandAllocatorImpl::ReleaseRuns(uint64_t Idle) {
   if (records_)
     records_->Clear();
   resets_++;
+  // an allocator gave back runs it never used (Allocate's self-reclaim): drop this one's unused runs at this Reset
+  // rather than holding them out for kIdleResets (M4-BUG-03)
+  auto epoch = device_->recording.trim_epoch.load(std::memory_order_relaxed);
+  auto effective_idle = epoch != seen_trim_epoch_ ? uint64_t(1) : Idle;
+  seen_trim_epoch_ = epoch;
   for (auto [arena, cursor] : {std::pair{&device_->recording.commands, &cpu_cursor_},
                               std::pair{&device_->recording.arguments, &gpu_cursor_}}) {
     for (size_t i = 0; i < cursor->taken; i++)
       cursor->runs[i].used = resets_;
     std::erase_if(cursor->runs, [&](auto &kept) {
-      if (resets_ - kept.used < Idle)
+      // a run far larger than a list needs goes back as soon as the list stops using it: one oversized run held out
+      // for kIdleResets starves the device's arena (M4-BUG-03)
+      if (resets_ - kept.used < effective_idle && !(kept.run.length > kMostRun && resets_ - kept.used >= 1))
         return false;
       arena->Release(kept.run);
       return true;
@@ -473,19 +480,26 @@ MTLD3D12CommandAllocatorImpl::Reset() {
   if (encoder_last)
     return FAIL(E_FAIL);
   // the passes' compute tessellators ran: the next passes have room for what a slot and a pass made at the most
-  auto grow = [](std::atomic<uint32_t> &most, uint32_t made, const char *what) {
-    for (auto now = most.load(); made > now;)
-      if (most.compare_exchange_weak(now, made)) {
-        Logger::info(str::format("CommandAllocator: a tessellated ", what, " ", made));
+  auto grow = [](std::atomic<uint32_t> &most, uint32_t made, uint32_t cap, uint32_t min_step, const char *what) {
+    // step up geometrically with headroom, so one pass that needs a little more does not make every later Reset
+    // size the arenas for exactly what it made, and never past what a pass can take (M4-BUG-03). the step's floor
+    // differs per counter: a patch slot starts out tiny, and a 1024 floor would jump it 200x at the first growth
+    for (auto now = most.load();;) {
+      if (made <= now || now >= cap)
+        break;
+      auto next = std::min<uint32_t>(cap, std::max<uint32_t>(made, now + std::max<uint32_t>(now >> 2, min_step)));
+      if (most.compare_exchange_weak(now, next)) {
+        Logger::info(str::format("CommandAllocator: a tessellated ", what, " ", next));
         break;
       }
+    }
   };
   for (auto pass : std::exchange(tessellation_passes_, {})) {
     auto slot = [&](uint64_t need) { return pass->patches ? uint32_t((need + pass->patches - 1) / pass->patches) : 0; };
-    grow(device_->tessellation_slot_points, slot(pass->need_points), "patch has room for points:");
-    grow(device_->tessellation_slot_indices, slot(pass->need_indices), "patch has room for indices:");
-    grow(device_->tessellation_pass_points, pass->need_points, "pass has room for points:");
-    grow(device_->tessellation_pass_indices, pass->need_indices, "pass has room for indices:");
+    grow(device_->tessellation_slot_points, slot(pass->need_points), device_->kTessellationMostPoints, 4u, "patch has room for points:");
+    grow(device_->tessellation_slot_indices, slot(pass->need_indices), device_->kTessellationMostIndices, 4u, "patch has room for indices:");
+    grow(device_->tessellation_pass_points, pass->need_points, device_->kTessellationMostPoints, 4096u, "pass has room for points:");
+    grow(device_->tessellation_pass_indices, pass->need_indices, device_->kTessellationMostIndices, 4096u, "pass has room for indices:");
   }
   // "the runtime will not allow a reset while a command list is still being executed": the lists' recording is what
   // the queues' threads still encode and the GPU still reads. Windows' drivers survive the reset and applications
@@ -1093,9 +1107,35 @@ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::draw(
 void
 MTLD3D12CommandAllocatorImpl::FinishTessellation(RenderEncoderData *Render) {
   auto batch = std::exchange(Render->tessellation, nullptr);
-  auto [draws, draws_offset] = AllocateGPUHeap(sizeof(TessellationDraw) * batch->draws, 16);
-  auto [counts, counts_offset] = AllocateGPUHeap(sizeof(uint32_t) * 3 * (batch->patches + 1), 16);
-  auto [pass, pass_offset] = AllocateGPUHeap(sizeof(TessellationPass), 16);
+  // M4-BUG-03: compute can_shrink FIRST. When every draw in the batch carries a fallback mesh draw, this pass's
+  // GPU-heap allocations (draws, counts, pass, points, indices) are all optional: allocate them non-spilling so a
+  // failure wastes zero bytes, and skip the compute-tessellation kernels cleanly under recording-arena pressure
+  // instead of cutting off the command list with E_OUTOFMEMORY.
+  bool can_shrink = true;
+  for (auto draw = batch->first; draw; draw = draw->next)
+    if (!draw->record.fallback) {
+      can_shrink = false;
+      break;
+    }
+  auto [draws, draws_offset] = AllocateGPUHeap(sizeof(TessellationDraw) * batch->draws, 16, !can_shrink);
+  auto [counts, counts_offset] = draws
+      ? AllocateGPUHeap(sizeof(uint32_t) * 3 * (batch->patches + 1), 16, !can_shrink)
+      : std::tuple<void *, size_t>{nullptr, 0};
+  auto [pass, pass_offset] = counts
+      ? AllocateGPUHeap(sizeof(TessellationPass), 16, !can_shrink)
+      : std::tuple<void *, size_t>{nullptr, 0};
+  if (can_shrink && (!draws || !counts || !pass)) {
+    // Every draw in this pass already carries a lossless fallback mesh draw with untouched Args, and its
+    // compute-tessellation indirect args are initialized to {0, 1, 0, 0, 0} (no-op). Skip the compute-tessellation
+    // kernels cleanly instead of cutting off the command list (M4-BUG-03).
+    for (auto draw = batch->first; draw; draw = draw->next) {
+      draw->indexed->index_buffer = gpu_heap_buffer_;
+      draw->indexed->index_buffer_offset = 0;
+      draw->points->buffer = gpu_heap_buffer_;
+    }
+    Render->order_aliases = batch->heap != obj_handle_t(gpu_heap_buffer_);
+    return;
+  }
   // the arena (TessellationBatch::Room). a point is {patch, u, v} (tess_point), at a whole point from the heap's start,
   // as the indices number them
   uint32_t point_room = batch->Room(batch->slot_points, batch->pass_points, batch->most_points,
@@ -1103,9 +1143,45 @@ MTLD3D12CommandAllocatorImpl::FinishTessellation(RenderEncoderData *Render) {
            index_room = batch->Room(batch->slot_indices, batch->pass_indices, batch->most_indices,
                                     device_->kTessellationMostIndices);
   constexpr size_t point = 3 * sizeof(uint32_t);
-  auto points = std::get<1>(AllocateGPUHeap(uint64_t(point_room + 1) * point, 16));
+  // Allocate points and indices in ONE non-spilling call so a failed attempt wastes zero bytes, halving the room
+  // until it fits; layout keeps points + point_room*point <= base_off + points_bytes <= base_off + indices_rel (zero
+  // overlap, 12-byte point alignment preserved).
+  size_t points = 0, indices = 0;
+  if (can_shrink) {
+    for (;;) {
+      size_t points_bytes = uint64_t(point_room + 1) * point;
+      size_t indices_rel = (points_bytes + 15) & ~size_t(15);
+      size_t total_bytes = indices_rel + uint64_t(index_room) * sizeof(uint32_t);
+      auto [ptr, base_off] = AllocateGPUHeap(total_bytes, 16, false);
+      if (ptr) {
+        points = base_off;
+        indices = index_room ? (base_off + indices_rel) : 0;
+        break;
+      }
+      if (!point_room && !index_room) {
+        // even the minimal one point must fit non-spilling; if the arena cannot spare it, skip the kernels cleanly
+        auto [min_ptr, min_off] = AllocateGPUHeap(point, 16, false);
+        if (!min_ptr) {
+          for (auto draw = batch->first; draw; draw = draw->next) {
+            draw->indexed->index_buffer = gpu_heap_buffer_;
+            draw->indexed->index_buffer_offset = 0;
+            draw->points->buffer = gpu_heap_buffer_;
+          }
+          Render->order_aliases = batch->heap != obj_handle_t(gpu_heap_buffer_);
+          return;
+        }
+        points = min_off;
+        indices = 0;
+        break;
+      }
+      point_room >>= 1;
+      index_room >>= 1;
+    }
+  } else {
+    points = std::get<1>(AllocateGPUHeap(uint64_t(point_room + 1) * point, 16));
+    indices = std::get<1>(AllocateGPUHeap(uint64_t(index_room) * sizeof(uint32_t), 16));
+  }
   points += (point - points % point) % point;
-  auto indices = std::get<1>(AllocateGPUHeap(uint64_t(index_room) * sizeof(uint32_t), 16));
   auto record = static_cast<TessellationDraw *>(draws);
   for (auto draw = batch->first; draw; draw = draw->next) {
     *record++ = draw->record;

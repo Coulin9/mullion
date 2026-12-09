@@ -1513,14 +1513,23 @@ public:
         return;
       }
     // what the lists recorded, which is theirs no longer: the application may record them again at once
-    std::vector<EncoderData *> recorded(Count);
-    std::vector<Com<MTLD3D12CommandAllocator>> allocators(Count);
+    // M4-BUG-03: push only lists that actually recorded (entry != nullptr) so a failed/discarded list's dangling
+    // entry never reaches Commit; recorded and allocators stay the same length (Commit indexes them in parallel)
+    std::vector<EncoderData *> recorded;
+    std::vector<Com<MTLD3D12CommandAllocator>> allocators;
+    recorded.reserve(Count);
+    allocators.reserve(Count);
     for (UINT i = 0; i < Count; i++) {
       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
-      recorded[i] = list->entry;
-      if ((allocators[i] = list->recorded_on))
-        allocators[i]->pending++;
+      if (!list->entry)
+        continue;
+      recorded.push_back(list->entry);
+      allocators.push_back(list->recorded_on);
+      if (allocators.back())
+        allocators.back()->pending++;
     }
+    if (recorded.empty())
+      return;
     Trace("ExecuteCommandLists of ", Count);
     FLIGHT_HEAVY(Sync, "queue %p: ExecuteCommandLists of %llu", this, uint64_t(Count));
     auto work = [this, recorded = std::move(recorded), allocators = std::move(allocators)]() mutable {
