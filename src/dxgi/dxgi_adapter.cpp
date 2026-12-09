@@ -49,8 +49,14 @@ LUID GetAdapterLuid(WMT::Device device) {
   }
 #endif
   WARN("Wine adapter identity unavailable; using Metal registry ID");
+#ifdef _WIN32
   // without a host mapping, keep distinct Metal devices distinct, in MoltenVK's byte order.
   return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+#else
+  // native macOS embedder (no Wine/MoltenVK interop): use Metal registryID directly without byte-swapping
+  // so LUID.HighPart stays non-negative and the 64-bit LUID fits signed int64 (e.g. 3DMark Choros Java Long).
+  return std::bit_cast<LUID>(device.registryID());
+#endif
 }
 
 // what an adapter reports of its Metal device before the configuration: the LUID, the GPU's name and the working set

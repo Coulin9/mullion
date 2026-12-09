@@ -800,7 +800,13 @@ GetAdapterLuid(WMT::Device device) {
       return open.AdapterLuid;
     }
   }
+#ifdef _WIN32
   return std::bit_cast<LUID>(__builtin_bswap64(device.registryID()));
+#else
+  // keep in sync with dxgi_adapter.cpp: the native macOS embedder uses the Metal registryID directly
+  // (no byte swap) so the LUID fits a signed int64 — 3DMark Choros parses deviceId as java.lang.Long.
+  return std::bit_cast<LUID>(device.registryID());
+#endif
 }
 
 NVAPI_INTERFACE
